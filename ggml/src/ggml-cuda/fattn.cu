@@ -280,7 +280,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_MUSA)
 }
 
-#ifdef GGML_USE_HIP
+#if !defined(GGML_USE_MUSA)
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -341,9 +341,27 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
         }
     }
 
+    // NVIDIA without tensor cores: the only sparse kernel is the tile kernel.
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
+        float logit_softcap;
+        memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+        // the tile kernel takes the sparse path only with a GQA width ncols2 > 1
+        const int gqa_ratio = Q->ne[2] / K->ne[2];
+        if (DKQ != 256 || DV != 256 || gqa_ratio % 2 != 0 || logit_softcap != 0.0f) {
+            return false;
+        }
+        // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
+        if (n_kv_max > n_kv/4) {
+            return false;
+        }
+        // decode only: it replaces the vector kernel, which reads every K/V row
+        return Q->ne[1] == 1 && n_kv >= 4096;
+    }
+
     return false;
 }
-#endif // GGML_USE_HIP
+#endif // !defined(GGML_USE_MUSA)
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
@@ -1025,6 +1043,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // The WMMA kernel is still much faster than the tile kernel for this case:
     if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
         return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
+    // Without tensor cores, only the tile kernel reads just the selected K/V rows of a sparse attention layer.
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && gqa_opt_applies && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
+            ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0])) {
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     // If there are no tensor cores available, use the generic tile kernel:

@@ -88,12 +88,12 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
         return false;
     }
 
-#ifdef GGML_USE_HIP
+#if !defined(GGML_USE_MUSA)
     return !ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
 #else
     GGML_UNUSED(cc);
     return true;
-#endif // GGML_USE_HIP
+#endif // !defined(GGML_USE_MUSA)
 }
 
 // Whether the tile kernel is preferred over the vector and WMMA kernels for quantized K/V data, the caller checks the GPU.
