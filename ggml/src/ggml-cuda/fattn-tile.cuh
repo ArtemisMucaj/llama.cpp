@@ -431,18 +431,23 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(
     return (ggml_cuda_fattn_tile_get_config(type_K, type_V, DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
 }
 
-#ifdef GGML_USE_HIP
+#if !defined(GGML_USE_MUSA)
 // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
 // Sparse attention is only implemented for FP16 data.
 static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
         const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
+#ifdef GGML_USE_HIP
     return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
            ggml_cuda_fattn_tile_get_config_amd_impl(type_K, type_V, DKQ, DV, ncols2) != 0 &&
            ggml_cuda_fattn_tile_get_config_amd_rdna_impl(type_K, type_V, DKQ, DV, ncols2) != 0;
+#else
+    // NVIDIA without tensor cores: only the head size of the Qwen4 QSA layers
+    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ == 256 && DV == 256 && ncols2 > 1 && !use_logit_softcap;
+#endif // GGML_USE_HIP
 }
 
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
-#endif // GGML_USE_HIP
+#endif // !defined(GGML_USE_MUSA)
 
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
@@ -811,12 +816,12 @@ static __global__ void flash_attn_tile(
 
     // Skip unused kernel variants for faster compilation:
 
-#ifndef GCN
+#if (defined(GGML_USE_HIP) && !defined(GCN)) || defined(GGML_USE_MUSA) || defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)
     if constexpr (use_sparse) {
         NO_DEVICE_CODE;
         return;
     }
-#endif // GCN
+#endif // (defined(GGML_USE_HIP) && !defined(GCN)) || defined(GGML_USE_MUSA) || defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)
 
     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
 
@@ -1195,7 +1200,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
 
     constexpr size_t nbytes_shared = 0;
 
-#ifdef GGML_USE_HIP
+#if !defined(GGML_USE_MUSA)
     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
         if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
             const int nwarps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
@@ -1206,7 +1211,9 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             return;
         }
     }
+#endif // !defined(GGML_USE_MUSA)
 
+#ifdef GGML_USE_HIP
     // Limit indexed bias tile widths to avoid spilling registers on AMD.
     // TODO: select the tile width in one function.
     constexpr int max_cols = !bias_indexed ? 64 : DKQ == 64 ? 32 : use_kv_rows ? 16 : 8;
